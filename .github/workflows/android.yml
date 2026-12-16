@@ -5,14 +5,9 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      publish_apk:
-        description: "Положить debug-APK в dist/ этой ветки (для ручной выгрузки)"
-        type: boolean
-        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -64,14 +59,3 @@ jobs:
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
           if-no-files-found: error
-
-      - name: Publish debug APK into branch (по запросу)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_apk }}
-        run: |
-          mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/AutoStock-debug.apk
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add dist/AutoStock-debug.apk
-          git commit -m "Выгрузка debug-APK для ручного скачивания [skip ci]"
-          git push origin HEAD:"${GITHUB_REF_NAME}"
