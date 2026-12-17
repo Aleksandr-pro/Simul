@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android-debug-release
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -48,14 +52,44 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: gradle --no-daemon :app:assembleRelease
 
-      - name: Build debug APK (ставится без ключа подписи)
-        run: gradle --no-daemon :app:assembleDebug
-
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AutoStock-apk-${{ github.run_number }}
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_name == 'arena/b34616a1-simul'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build debug APK
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Publish stable download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: autostock-debug-latest
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk AutoStock-debug.apk
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+              --title "AutoStock — последняя debug-сборка" \
+              --notes "Прямая ссылка на последний APK ветки arena/b34616a1-simul. Обновляется при каждом push."
+          fi
+          gh release upload "$TAG" AutoStock-debug.apk --clobber
+          gh release edit "$TAG" --notes "Последняя сборка: коммит ${GITHUB_SHA:0:7}, номер сборки ${GITHUB_RUN_NUMBER}."
