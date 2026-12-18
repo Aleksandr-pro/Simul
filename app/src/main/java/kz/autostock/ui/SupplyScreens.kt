@@ -115,7 +115,6 @@ fun ProductPicker(
 fun QuantityField(label: String, value: String, max: Int? = null, onChange: (String) -> Unit) {
     val n = Quantity.parse(value)
     val tooMany = max != null && n > max
-    val warning: (@Composable () -> Unit)? = if (tooMany) ({ Text("Больше, чем на складе: $max шт.") }) else null
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = { onChange(Quantity.step(value, -1, max)) }) { Text("−") }
         OutlinedTextField(
@@ -124,12 +123,12 @@ fun QuantityField(label: String, value: String, max: Int? = null, onChange: (Str
             label = { Text(label) },
             singleLine = true,
             isError = tooMany,
-            supportingText = warning,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
             modifier = Modifier.weight(1f),
         )
         OutlinedButton(onClick = { onChange(Quantity.step(value, +1, max)) }) { Text("+") }
     }
+    if (tooMany) Text("Больше, чем на складе: $max шт.", color = MaterialTheme.colorScheme.error)
 }
 
 @Composable
@@ -419,9 +418,11 @@ private fun WriteOffSection(vm: AppViewModel) {
                     Button(
                         enabled = current != null && Quantity.canWriteOff(Quantity.parse(qty), stock),
                         onClick = {
-                            val p = picked ?: return@Button
-                            vm.recordWriteOff(p.id, Quantity.parse(qty), reason, comment, photo)
-                            picked = null; qty = "1"; comment = ""; photo = null
+                            val p = picked
+                            if (p != null) {
+                                vm.recordWriteOff(p.id, Quantity.parse(qty), reason, comment, photo)
+                                picked = null; qty = "1"; comment = ""; photo = null
+                            }
                         },
                     ) { Text("Списать") }
                 }
@@ -481,9 +482,11 @@ private fun SupplierReturnSection(vm: AppViewModel) {
                     Button(
                         enabled = current != null && Quantity.canWriteOff(Quantity.parse(qty), stock),
                         onClick = {
-                            val p = picked ?: return@Button
-                            vm.recordSupplierReturn(p.id, Quantity.parse(qty), supplier, reason)
-                            picked = null; qty = "1"; reason = ""
+                            val p = picked
+                            if (p != null) {
+                                vm.recordSupplierReturn(p.id, Quantity.parse(qty), supplier, reason)
+                                picked = null; qty = "1"; reason = ""
+                            }
                         },
                     ) { Text("Оформить возврат") }
                 }
