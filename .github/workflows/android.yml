@@ -35,7 +35,13 @@ jobs:
           gradle-version: "8.11.1"
 
       - name: Unit tests
-        run: gradle --no-daemon :app:testDebugUnitTest
+        run: |
+          set +e
+          gradle --no-daemon :app:testDebugUnitTest > "$RUNNER_TEMP/unit.log" 2>&1
+          code=$?
+          grep -E "^e: |^w: .*error|FAILED|Exception|expected|What went wrong|Could not" "$RUNNER_TEMP/unit.log" | head -40 | while IFS= read -r l; do echo "::error title=unit::${l//$'\n'/ }"; done
+          tail -60 "$RUNNER_TEMP/unit.log"
+          exit $code
 
       - name: Decode signing keystore
         if: ${{ env.ANDROID_KEYSTORE_B64 != '' }}
