@@ -12,6 +12,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kz.autostock.data.AutoStockDatabase
+import kz.autostock.data.PriceHistoryRow
+import kz.autostock.data.SupplierReturnRow
+import kz.autostock.data.SupplyDocumentEntity
+import kz.autostock.data.SupplyItemRow
+import kz.autostock.data.SupplyLineInput
+import kz.autostock.data.WriteOffRow
 import kz.autostock.data.MovementRow
 import kz.autostock.data.ProductEntity
 import kz.autostock.data.ProductRow
@@ -187,7 +193,7 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
 
     fun recordSupply(productId: Long, packs: Int, purchasePriceKzt: Long) =
         launchSafe("Поставка принята") {
-            db.operations().recordSupply(productId, packs, purchasePriceKzt, System.currentTimeMillis())
+            db.operations().recordQuickSupply(productId, packs, purchasePriceKzt, System.currentTimeMillis())
         }
 
     fun cancelSupply(movementId: Long) =
@@ -195,10 +201,87 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
             db.operations().cancelSupply(movementId, System.currentTimeMillis())
         }
 
-    fun recordWriteOff(productId: Long, quantity: Int, reason: String) =
-        launchSafe("Списание записано") {
-            db.operations().recordWriteOff(productId, quantity, reason.ifBlank { "списание" }, System.currentTimeMillis())
+    fun cancelSupplyDocument(docId: Long) =
+        launchSafe("Поставка отменена целиком") {
+            db.operations().cancelSupplyDocument(docId, System.currentTimeMillis())
         }
+
+    // ---- поставки, списания, возвраты, цены ----
+
+    val supplyDocuments: StateFlow<List<SupplyDocumentEntity>> =
+        db.supplyQueries().observeDocuments().stateIn(viewModelScope, started, emptyList())
+
+    val priceHistory: StateFlow<List<PriceHistoryRow>> =
+        db.supplyQueries().observePriceHistory().stateIn(viewModelScope, started, emptyList())
+
+    val writeOffs: StateFlow<List<WriteOffRow>> =
+        db.writeOffs().observeAll().stateIn(viewModelScope, started, emptyList())
+
+    val supplierReturns: StateFlow<List<SupplierReturnRow>> =
+        db.supplierReturns().observeAll().stateIn(viewModelScope, started, emptyList())
+
+    fun observeSupplyItems(docId: Long): StateFlow<List<SupplyItemRow>> =
+        db.supplyQueries().observeItems(docId).stateIn(viewModelScope, started, emptyList())
+
+    /** Документ поступления из формы. onDone получает id документа при успехе. */
+    fun recordSupplyDocument(
+        supplierName: String,
+        comment: String,
+        lines: List<SupplyLineInput>,
+        onDone: (Long) -> Unit,
+    ) {
+        viewModelScope.launch {
+            try {
+                val id = db.operations().recordSupplyDocument(
+                    supplierName.trim(), comment.trim(), lines, System.currentTimeMillis(),
+                )
+                _message.value = "Поставка принята"
+                onDone(id)
+            } catch (e: Exception) {
+                _message.value = e.message ?: "Ошибка"
+            }
+        }
+    }
+
+    /** Данные для PDF документа поступления. */
+    fun loadSupplyForPdf(docId: Long, onReady: (SupplyDocumentEntity, List<SupplyItemRow>) -> Unit) {
+        viewModelScope.launch {
+            val doc = db.supplyQueries().getDocument(docId)
+            if (doc == null) {
+                _message.value = "Документ не найден"
+            } else {
+                onReady(doc, db.supplyQueries().getItems(docId))
+            }
+        }
+    }
+
+    fun recordWriteOff(
+        productId: Long,
+        quantity: Int,
+        reason: String,
+        comment: String = "",
+        photoPath: String? = null,
+    ) = launchSafe("Списание записано") {
+        db.operations().recordWriteOff(productId, quantity, reason, comment.trim(), photoPath, System.currentTimeMillis())
+    }
+
+    fun recordSupplierReturn(productId: Long, quantity: Int, supplierName: String, reason: String) =
+        launchSafe("Возврат поставщику записан") {
+            db.operations().recordSupplierReturn(
+                productId, quantity, supplierName.trim(), reason.trim(), System.currentTimeMillis(),
+            )
+        }
+
+    /** Быстрое создание товара прямо из формы поставки. Выбрать его можно сразу после сохранения. */
+    fun createQuickProduct(name: String, sku: String, piecesPerPack: String, retailPrice: String) =
+        saveProduct(
+            ProductInput(
+                name = name,
+                sku = sku,
+                piecesPerPack = piecesPerPack.ifBlank { "1" },
+                retailPrice = retailPrice.ifBlank { "0" },
+            )
+        ) {}
 
     // ---- корзина продажи ----
 

@@ -43,6 +43,7 @@ data class MovementRow(
     val createdAtEpochMs: Long,
     val comment: String,
     val productName: String,
+    val refId: Long?,
 )
 
 data class SalesSummary(val count: Int, val revenueKzt: Long)
@@ -81,7 +82,7 @@ interface MovementDao {
     @Query(
         """
         SELECT m.id AS id, m.type AS type, m.delta AS delta, m.createdAtEpochMs AS createdAtEpochMs,
-               m.comment AS comment, p.name AS productName
+               m.comment AS comment, p.name AS productName, m.refId AS refId
         FROM stock_movements m JOIN products p ON p.id = m.productId
         ORDER BY m.createdAtEpochMs DESC, m.id DESC
         LIMIT 300
@@ -116,6 +117,21 @@ abstract class OperationsDao {
     protected abstract suspend fun insertSaleItem(item: SaleItemEntity): Long
 
     @Insert
+    protected abstract suspend fun insertSupplyDocument(doc: SupplyDocumentEntity): Long
+
+    @Insert
+    protected abstract suspend fun insertSupplyItem(item: SupplyItemEntity): Long
+
+    @Insert
+    protected abstract suspend fun insertPriceHistory(row: PriceHistoryEntity): Long
+
+    @Insert
+    protected abstract suspend fun insertWriteOff(row: WriteOffEntity): Long
+
+    @Insert
+    protected abstract suspend fun insertSupplierReturn(row: SupplierReturnEntity): Long
+
+    @Insert
     protected abstract suspend fun insertMovement(movement: StockMovementEntity): Long
 
     @Query("SELECT COALESCE(SUM(delta), 0) FROM stock_movements WHERE productId = :productId")
@@ -129,6 +145,19 @@ abstract class OperationsDao {
 
     @Query("SELECT * FROM stock_movements WHERE id = :id")
     protected abstract suspend fun movement(id: Long): StockMovementEntity?
+
+    @Query("SELECT * FROM supply_documents WHERE id = :id")
+    protected abstract suspend fun document(id: Long): SupplyDocumentEntity?
+
+    @Query("SELECT * FROM supply_items WHERE documentId = :docId ORDER BY id")
+    protected abstract suspend fun itemsOf(docId: Long): List<SupplyItemEntity>
+
+    /** Сколько раз движение уже было отменено встречной записью. */
+    @Query("SELECT COUNT(*) FROM stock_movements WHERE type = 'SUPPLY_CANCEL' AND refId = :movementId")
+    protected abstract suspend fun cancelledCount(movementId: Long): Int
+
+    @Query("UPDATE supply_documents SET cancelled = 1 WHERE id = :id")
+    protected abstract suspend fun markDocumentCancelled(id: Long)
 
     @Query("UPDATE products SET purchasePriceKzt = :price WHERE id = :productId")
     protected abstract suspend fun setPurchasePrice(productId: Long, price: Long)
@@ -163,53 +192,121 @@ abstract class OperationsDao {
         return saleId
     }
 
-    /** Приход: packs упаковок по piecesPerPack штук, закупочная цена за штуку. */
+    /**
+     * Документ поступления из нескольких позиций. Всё или ничего: одна транзакция.
+     * Цена за штуку; если она отличается от текущей закупочной, пишется история цен.
+     */
     @Transaction
-    open suspend fun recordSupply(productId: Long, packs: Int, purchasePriceKzt: Long, nowMs: Long): Long {
-        val p = product(productId) ?: throw IllegalArgumentException("Товар не найден")
-        require(!p.archived) { "Товар в архиве" }
-        require(purchasePriceKzt >= 0) { "Цена не может быть отрицательной" }
-        val pieces = StockLedger.piecesFromPacks(packs, p.piecesPerPack)
-        require(pieces > 0) { "Количество должно быть больше нуля" }
-        val movementId = insertMovement(
-            StockMovementEntity(
-                productId = productId,
-                type = MovementType.SUPPLY.name,
-                delta = pieces,
+    open suspend fun recordSupplyDocument(
+        supplierName: String,
+        comment: String,
+        lines: List<SupplyLineInput>,
+        nowMs: Long,
+    ): Long {
+        require(lines.isNotEmpty()) { "Добавьте хотя бы одну позицию" }
+        val resolved = lines.map { line ->
+            val p = product(line.productId) ?: throw IllegalArgumentException("Товар не найден")
+            require(!p.archived) { "Товар «${p.name}» в архиве" }
+            require(line.priceKzt >= 0) { "Цена не может быть отрицательной" }
+            val pieces = StockLedger.piecesFromPacks(line.packs, p.piecesPerPack)
+            require(pieces > 0) { "Количество по «${p.name}» должно быть больше нуля" }
+            Triple(line, p, pieces)
+        }
+        val total = resolved.sumOf { (line, _, pieces) -> pieces.toLong() * line.priceKzt }
+        val docId = insertSupplyDocument(
+            SupplyDocumentEntity(
                 createdAtEpochMs = nowMs,
-                comment = "$packs уп. × ${p.piecesPerPack} шт., закупка $purchasePriceKzt ₸ за шт.",
+                supplierName = supplierName,
+                totalKzt = total,
+                cancelled = false,
+                comment = comment,
             )
         )
-        setPurchasePrice(productId, purchasePriceKzt)
-        setLastSupply(productId, nowMs)
-        return movementId
-    }
-
-    /** Списание: товар испортился, потерян и т. п. Остаток не может уйти в минус. */
-    @Transaction
-    open suspend fun recordWriteOff(productId: Long, quantity: Int, reason: String, nowMs: Long): Long {
-        require(quantity > 0) { "Количество должно быть больше нуля" }
-        val available = balance(productId)
-        if (available < quantity) throw InsufficientStockException(productId, available, quantity)
-        return insertMovement(
-            StockMovementEntity(
-                productId = productId,
-                type = MovementType.WRITE_OFF.name,
-                delta = -quantity,
-                createdAtEpochMs = nowMs,
-                comment = reason,
+        for ((line, p, pieces) in resolved) {
+            val movementId = insertMovement(
+                StockMovementEntity(
+                    productId = p.id,
+                    type = MovementType.SUPPLY.name,
+                    delta = pieces,
+                    createdAtEpochMs = nowMs,
+                    refId = docId,
+                    comment = "${line.packs} уп. × ${p.piecesPerPack} шт.",
+                )
             )
-        )
+            insertSupplyItem(
+                SupplyItemEntity(
+                    documentId = docId,
+                    productId = p.id,
+                    packs = line.packs,
+                    pieces = pieces,
+                    priceKzt = line.priceKzt,
+                    lineTotalKzt = pieces.toLong() * line.priceKzt,
+                    movementId = movementId,
+                )
+            )
+            if (line.priceKzt != p.purchasePriceKzt) {
+                insertPriceHistory(
+                    PriceHistoryEntity(
+                        productId = p.id,
+                        oldPriceKzt = p.purchasePriceKzt,
+                        priceKzt = line.priceKzt,
+                        changedAtEpochMs = nowMs,
+                        documentId = docId,
+                    )
+                )
+            }
+            setPurchasePrice(p.id, line.priceKzt)
+            setLastSupply(p.id, nowMs)
+        }
+        return docId
     }
 
     /**
-     * Отмена ошибочной поставки: исходная запись остаётся, добавляется встречное движение.
-     * Отмена возможна, только если оприходованный товар ещё не продан.
+     * Отмена всего документа: по каждой позиции — встречное движение. Исходные записи остаются.
+     * Отмена невозможна, если часть товара из поставки уже продана.
      */
+    @Transaction
+    open suspend fun cancelSupplyDocument(docId: Long, nowMs: Long) {
+        val doc = document(docId) ?: throw IllegalArgumentException("Поставка не найдена")
+        require(!doc.cancelled) { "Поставка уже отменена" }
+        val items = itemsOf(docId)
+        for (item in items) {
+            require(cancelledCount(item.movementId) == 0) { "Часть позиций уже отменена" }
+            val available = balance(item.productId)
+            if (available < item.pieces) throw InsufficientStockException(item.productId, available, item.pieces)
+        }
+        for (item in items) {
+            insertMovement(
+                StockMovementEntity(
+                    productId = item.productId,
+                    type = MovementType.SUPPLY_CANCEL.name,
+                    delta = -item.pieces,
+                    createdAtEpochMs = nowMs,
+                    refId = item.movementId,
+                    comment = "отмена поставки №$docId",
+                )
+            )
+        }
+        markDocumentCancelled(docId)
+    }
+
+    /** Быстрая поставка одной позицией: тоже оформляется документом. */
+    @Transaction
+    open suspend fun recordQuickSupply(productId: Long, packs: Int, priceKzt: Long, nowMs: Long): Long =
+        recordSupplyDocument(
+            supplierName = "",
+            comment = "",
+            lines = listOf(SupplyLineInput(productId, packs, priceKzt)),
+            nowMs = nowMs,
+        )
+
+    /** Отмена поступления без документа (записи до версии 3). */
     @Transaction
     open suspend fun cancelSupply(movementId: Long, nowMs: Long): Long {
         val original = movement(movementId) ?: throw IllegalArgumentException("Движение не найдено")
         require(original.type == MovementType.SUPPLY.name) { "Отменить можно только поставку" }
+        require(original.refId == null) { "Поставка оформлена документом: отменяйте её целиком" }
+        require(cancelledCount(movementId) == 0) { "Поставка уже отменена" }
         val available = balance(original.productId)
         if (available < original.delta) {
             throw InsufficientStockException(original.productId, available, original.delta)
@@ -222,6 +319,77 @@ abstract class OperationsDao {
                 createdAtEpochMs = nowMs,
                 refId = movementId,
                 comment = "отмена поставки №$movementId",
+            )
+        )
+    }
+
+    /** Списание с причиной, комментарием и фото. Остаток не может уйти в минус. */
+    @Transaction
+    open suspend fun recordWriteOff(
+        productId: Long,
+        quantity: Int,
+        reason: String,
+        comment: String,
+        photoPath: String?,
+        nowMs: Long,
+    ): Long {
+        require(quantity > 0) { "Количество должно быть больше нуля" }
+        product(productId) ?: throw IllegalArgumentException("Товар не найден")
+        val available = balance(productId)
+        if (available < quantity) throw InsufficientStockException(productId, available, quantity)
+        val movementId = insertMovement(
+            StockMovementEntity(
+                productId = productId,
+                type = MovementType.WRITE_OFF.name,
+                delta = -quantity,
+                createdAtEpochMs = nowMs,
+                comment = reason,
+            )
+        )
+        return insertWriteOff(
+            WriteOffEntity(
+                productId = productId,
+                quantity = quantity,
+                reason = reason,
+                comment = comment,
+                photoPath = photoPath,
+                createdAtEpochMs = nowMs,
+                movementId = movementId,
+            )
+        )
+    }
+
+    /** Возврат товара поставщику: уменьшает склад, сумма — по закупочной цене. */
+    @Transaction
+    open suspend fun recordSupplierReturn(
+        productId: Long,
+        quantity: Int,
+        supplierName: String,
+        reason: String,
+        nowMs: Long,
+    ): Long {
+        require(quantity > 0) { "Количество должно быть больше нуля" }
+        val p = product(productId) ?: throw IllegalArgumentException("Товар не найден")
+        val available = balance(productId)
+        if (available < quantity) throw InsufficientStockException(productId, available, quantity)
+        val movementId = insertMovement(
+            StockMovementEntity(
+                productId = productId,
+                type = MovementType.SUPPLIER_RETURN.name,
+                delta = -quantity,
+                createdAtEpochMs = nowMs,
+                comment = "возврат поставщику: $reason",
+            )
+        )
+        return insertSupplierReturn(
+            SupplierReturnEntity(
+                productId = productId,
+                quantity = quantity,
+                supplierName = supplierName,
+                reason = reason,
+                createdAtEpochMs = nowMs,
+                movementId = movementId,
+                amountKzt = quantity.toLong() * p.purchasePriceKzt,
             )
         )
     }

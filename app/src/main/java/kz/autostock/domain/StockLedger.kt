@@ -7,7 +7,7 @@ package kz.autostock.domain
  * движений (поступления, продажи, списания, корректировки, возвраты).
  * Движения не удаляются; ошибки исправляются встречными движениями.
  */
-enum class MovementType { OPENING, SUPPLY, SALE, WRITE_OFF, RETURN, ADJUSTMENT, SUPPLY_CANCEL }
+enum class MovementType { OPENING, SUPPLY, SALE, WRITE_OFF, RETURN, ADJUSTMENT, SUPPLY_CANCEL, SUPPLIER_RETURN }
 
 /** delta — изменение количества в штуках (может быть отрицательным). */
 data class StockMovement(

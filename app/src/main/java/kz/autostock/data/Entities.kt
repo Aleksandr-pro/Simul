@@ -105,3 +105,62 @@ data class SaleItemEntity(
     val discountKzt: Long = 0,
     val lineTotalKzt: Long,
 )
+
+/** Документ поступления («Поставка №000124»). Сам документ не удаляется, отмена — флаг и встречные движения. */
+@Entity(tableName = "supply_documents")
+data class SupplyDocumentEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val createdAtEpochMs: Long,
+    val supplierName: String,
+    val totalKzt: Long,
+    val cancelled: Boolean = false,
+    val comment: String = "",
+)
+
+/** Позиция документа поступления. movementId — движение склада, созданное этой позицией. */
+@Entity(tableName = "supply_items")
+data class SupplyItemEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val documentId: Long,
+    val productId: Long,
+    val packs: Int,
+    val pieces: Int,
+    val priceKzt: Long,
+    val lineTotalKzt: Long,
+    val movementId: Long,
+)
+
+/** История закупочных цен: одна строка при каждом изменении цены за штуку. */
+@Entity(tableName = "price_history")
+data class PriceHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val productId: Long,
+    val oldPriceKzt: Long,
+    val priceKzt: Long,
+    val changedAtEpochMs: Long,
+    val documentId: Long,
+)
+
+@Entity(tableName = "write_offs")
+data class WriteOffEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val productId: Long,
+    val quantity: Int,
+    val reason: String,
+    val comment: String,
+    val photoPath: String?,
+    val createdAtEpochMs: Long,
+    val movementId: Long,
+)
+
+@Entity(tableName = "supplier_returns")
+data class SupplierReturnEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val productId: Long,
+    val quantity: Int,
+    val supplierName: String,
+    val reason: String,
+    val createdAtEpochMs: Long,
+    val movementId: Long,
+    val amountKzt: Long,
+)

@@ -14,8 +14,13 @@ import androidx.room.RoomDatabase
         StockMovementEntity::class,
         SaleEntity::class,
         SaleItemEntity::class,
+        SupplyDocumentEntity::class,
+        SupplyItemEntity::class,
+        PriceHistoryEntity::class,
+        WriteOffEntity::class,
+        SupplierReturnEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class AutoStockDatabase : RoomDatabase() {
@@ -23,6 +28,9 @@ abstract class AutoStockDatabase : RoomDatabase() {
     abstract fun movements(): MovementDao
     abstract fun operations(): OperationsDao
     abstract fun sales(): SalesDao
+    abstract fun supplyQueries(): SupplyQueryDao
+    abstract fun writeOffs(): WriteOffDao
+    abstract fun supplierReturns(): SupplierReturnDao
 
     companion object {
         const val NAME = "autostock.db"

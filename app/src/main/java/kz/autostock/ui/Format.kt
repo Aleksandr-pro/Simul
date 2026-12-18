@@ -17,6 +17,7 @@ fun movementTitle(type: String): String = when (type) {
     "RETURN" -> "Возврат"
     "ADJUSTMENT" -> "Корректировка"
     "SUPPLY_CANCEL" -> "Отмена поставки"
+    "SUPPLIER_RETURN" -> "Возврат поставщику"
     else -> type
 }
 

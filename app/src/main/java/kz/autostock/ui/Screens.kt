@@ -65,7 +65,7 @@ fun AutoStockRoot(vm: AppViewModel) {
             when (tab) {
                 0 -> HomeScreen(vm)
                 1 -> ProductsTab(vm)
-                2 -> SupplyScreen(vm)
+                2 -> SupplyHub(vm)
                 3 -> SaleScreen(vm)
                 else -> HistoryScreen(vm)
             }
@@ -103,68 +103,6 @@ private fun StatCard(title: String, value: String) {
         Column(Modifier.padding(16.dp)) {
             Text(title, style = MaterialTheme.typography.labelLarge)
             Text(value, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun SupplyScreen(vm: AppViewModel) {
-    val products by vm.products.collectAsState()
-    var selected by remember { mutableStateOf<ProductRow?>(null) }
-    var packs by remember { mutableStateOf("1") }
-    var price by remember { mutableStateOf("") }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxWidth().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item { Text("Приход товара", style = MaterialTheme.typography.titleMedium) }
-        item { Text("Выберите товар:") }
-        items(products, key = { it.id }) { p ->
-            val isSelected = selected?.id == p.id
-            Card(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier.padding(12.dp).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(p.name, fontWeight = FontWeight.SemiBold)
-                        Text("В упаковке ${p.piecesPerPack} шт. · на складе ${p.balance} шт.")
-                    }
-                    FilterChip(
-                        selected = isSelected,
-                        onClick = {
-                            selected = if (isSelected) null else p
-                            price = if (isSelected) "" else p.purchasePriceKzt.toString()
-                        },
-                        label = { Text(if (isSelected) "Выбрано" else "Выбрать") },
-                    )
-                }
-            }
-        }
-        item {
-            val sel = selected
-            if (sel != null) {
-                HorizontalDivider()
-                Text("Поставка: ${sel.name}", fontWeight = FontWeight.SemiBold)
-                OutlinedTextField(
-                    packs, { packs = it }, label = { Text("Количество упаковок") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                Text("= ${(packs.toIntOrNull() ?: 0) * sel.piecesPerPack} шт.")
-                OutlinedTextField(
-                    price, { price = it }, label = { Text("Закупочная цена за шт., ₸") }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                Spacer(Modifier.height(8.dp))
-                Button(onClick = {
-                    vm.recordSupply(sel.id, packs.toIntOrNull() ?: 0, price.toLongOrNull() ?: 0L)
-                    selected = null
-                    packs = "1"
-                    price = ""
-                }) { Text("Принять поставку") }
-            }
         }
     }
 }
@@ -253,7 +191,7 @@ private fun HistoryScreen(vm: AppViewModel) {
     ) {
         item { Text("История операций", style = MaterialTheme.typography.titleMedium) }
         item { Text("Записи не удаляются. Ошибки исправляются встречными движениями.") }
-        items(rows, key = { it.id }) { r -> MovementCard(r, onCancel = { vm.cancelSupply(r.id) }) }
+        items(rows, key = { it.id }) { r -> MovementCard(r, onCancel = { if (r.refId != null) vm.cancelSupplyDocument(r.refId) else vm.cancelSupply(r.id) }) }
     }
 }
 
