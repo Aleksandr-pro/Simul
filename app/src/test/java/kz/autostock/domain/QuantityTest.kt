@@ -21,7 +21,8 @@ class QuantityTest {
     @Test
     fun `plus is capped at the maximum`() {
         assertEquals("5", Quantity.step("5", +1, max = 5))
-        assertEquals("4", Quantity.step("4", +1, max = 5))
+        assertEquals("5", Quantity.step("4", +1, max = 5))
+        assertEquals("5", Quantity.step("9", +1, max = 5))
     }
 
     @Test
