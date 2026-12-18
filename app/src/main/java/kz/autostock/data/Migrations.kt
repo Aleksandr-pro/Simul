@@ -57,3 +57,33 @@ val MIGRATION_2_3: Migration = object : Migration(2, 3) {
         )
     }
 }
+
+/** Схема v3 → v4: скидки на товар, покупатель и оплата в чеке, погашения долгов, возвраты, черновики. */
+val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE products ADD COLUMN discountKind TEXT NOT NULL DEFAULT 'NONE'")
+        db.execSQL("ALTER TABLE products ADD COLUMN discountValue INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE products ADD COLUMN discountUntilEpochMs INTEGER")
+        db.execSQL("ALTER TABLE products ADD COLUMN discountOn INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE sales ADD COLUMN customerName TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sales ADD COLUMN customerPhone TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE sales ADD COLUMN paidKzt INTEGER NOT NULL DEFAULT 0")
+        // Прежние продажи считаем оплаченными полностью.
+        db.execSQL("UPDATE sales SET paidKzt = totalKzt")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `debt_payments` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`saleId` INTEGER NOT NULL, `amountKzt` INTEGER NOT NULL, `paymentMethod` TEXT NOT NULL, " +
+                "`createdAtEpochMs` INTEGER NOT NULL)"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `sale_returns` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`saleId` INTEGER NOT NULL, `saleItemId` INTEGER NOT NULL, `productId` INTEGER NOT NULL, " +
+                "`quantity` INTEGER NOT NULL, `reason` TEXT NOT NULL, `toStock` INTEGER NOT NULL, " +
+                "`amountKzt` INTEGER NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, `movementId` INTEGER)"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `cart_drafts` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`title` TEXT NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, `payload` TEXT NOT NULL)"
+        )
+    }
+}

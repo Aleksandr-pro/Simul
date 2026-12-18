@@ -66,7 +66,7 @@ fun AutoStockRoot(vm: AppViewModel) {
                 0 -> HomeScreen(vm)
                 1 -> ProductsTab(vm)
                 2 -> SupplyHub(vm)
-                3 -> SaleScreen(vm)
+                3 -> SaleHub(vm)
                 else -> HistoryScreen(vm)
             }
         }
@@ -103,81 +103,6 @@ private fun StatCard(title: String, value: String) {
         Column(Modifier.padding(16.dp)) {
             Text(title, style = MaterialTheme.typography.labelLarge)
             Text(value, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-        }
-    }
-}
-
-@Composable
-private fun SaleScreen(vm: AppViewModel) {
-    val products by vm.products.collectAsState()
-    val cart by vm.cart.collectAsState()
-    var query by remember { mutableStateOf("") }
-    var payment by remember { mutableStateOf(PAYMENT_METHODS.first()) }
-    val total = cart.sumOf { it.lineTotalKzt }
-
-    val filtered = products.filter {
-        query.isBlank() || it.name.contains(query, true) || it.sku.contains(query, true)
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxWidth().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        item {
-            OutlinedTextField(
-                value = query, onValueChange = { query = it }, singleLine = true,
-                label = { Text("Поиск товара") }, modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        items(filtered, key = { it.id }) { p ->
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(p.name)
-                    Text("${kzt(p.retailPriceKzt)} · на складе ${p.balance} шт.")
-                }
-                Button(
-                    onClick = { vm.addToCart(p) },
-                    enabled = p.balance > (cart.find { it.productId == p.id }?.quantity ?: 0),
-                ) { Text("+ В чек") }
-            }
-        }
-        item { HorizontalDivider() }
-        item { Text("Чек", style = MaterialTheme.typography.titleMedium) }
-        if (cart.isEmpty()) item { Text("Корзина пуста") }
-        items(cart, key = { it.productId }) { line ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp)) {
-                    Text(line.name, fontWeight = FontWeight.SemiBold)
-                    Text("${kzt(line.unitPriceKzt)} × ${line.quantity} · скидка ${line.discountPercent}%")
-                    Text("Сумма: ${kzt(line.lineTotalKzt)}", fontWeight = FontWeight.SemiBold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = { vm.changeQuantity(line.productId, -1) }) { Text("−") }
-                        OutlinedButton(onClick = { vm.changeQuantity(line.productId, 1) }) { Text("+") }
-                        OutlinedButton(onClick = { vm.setDiscount(line.productId, line.discountPercent - 5) }) { Text("−5%") }
-                        OutlinedButton(onClick = { vm.setDiscount(line.productId, line.discountPercent + 5) }) { Text("+5%") }
-                    }
-                }
-            }
-        }
-        if (cart.isNotEmpty()) {
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PAYMENT_METHODS.forEach { m ->
-                        FilterChip(selected = payment == m, onClick = { payment = m }, label = { Text(m) })
-                    }
-                }
-            }
-            item { Text("Итого: ${kzt(total)}", style = MaterialTheme.typography.titleLarge) }
-            item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { vm.checkout(payment) }) { Text("Оформить продажу") }
-                    OutlinedButton(onClick = { vm.clearCart() }) { Text("Очистить") }
-                }
-            }
         }
     }
 }

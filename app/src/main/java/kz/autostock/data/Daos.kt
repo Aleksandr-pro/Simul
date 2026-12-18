@@ -7,6 +7,10 @@ import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 import kz.autostock.domain.InsufficientStockException
+import kz.autostock.domain.debtOf
+import kz.autostock.domain.repayable
+import kz.autostock.domain.returnAmount
+import kz.autostock.domain.returnable
 import kz.autostock.domain.MovementType
 import kz.autostock.domain.StockLedger
 
@@ -34,6 +38,10 @@ data class ProductRow(
     val photoPaths: String,
     val lastSupplyAtEpochMs: Long?,
     val balance: Int,
+    val discountKind: String = "NONE",
+    val discountValue: Int = 0,
+    val discountUntilEpochMs: Long? = null,
+    val discountOn: Boolean = true,
 )
 
 data class MovementRow(
@@ -134,6 +142,27 @@ abstract class OperationsDao {
     @Insert
     protected abstract suspend fun insertMovement(movement: StockMovementEntity): Long
 
+    @Insert
+    protected abstract suspend fun insertDebtPayment(row: DebtPaymentEntity): Long
+
+    @Insert
+    protected abstract suspend fun insertSaleReturn(row: SaleReturnEntity): Long
+
+    @Query("SELECT * FROM sales WHERE id = :id")
+    protected abstract suspend fun sale(id: Long): SaleEntity?
+
+    @Query("SELECT * FROM sale_items WHERE id = :id")
+    protected abstract suspend fun saleItem(id: Long): SaleItemEntity?
+
+    @Query("SELECT COALESCE(SUM(quantity), 0) FROM sale_returns WHERE saleItemId = :itemId")
+    protected abstract suspend fun returnedQty(itemId: Long): Int
+
+    @Query("SELECT COALESCE(SUM(amountKzt), 0) FROM sale_returns WHERE saleId = :saleId")
+    protected abstract suspend fun returnedAmount(saleId: Long): Long
+
+    @Query("SELECT COALESCE(SUM(amountKzt), 0) FROM debt_payments WHERE saleId = :saleId")
+    protected abstract suspend fun repaidAmount(saleId: Long): Long
+
     @Query("SELECT COALESCE(SUM(delta), 0) FROM stock_movements WHERE productId = :productId")
     protected abstract suspend fun balance(productId: Long): Int
 
@@ -169,6 +198,10 @@ abstract class OperationsDao {
     open suspend fun recordSale(sale: SaleEntity, items: List<SaleItemEntity>, nowMs: Long): Long {
         require(items.isNotEmpty()) { "Продажа без позиций" }
         items.forEach { require(it.quantity > 0) { "Количество должно быть больше нуля" } }
+        require(sale.paidKzt in 0..sale.totalKzt) { "Оплата не может быть больше суммы чека" }
+        require(
+            sale.paidKzt >= sale.totalKzt || sale.customerName.isNotBlank() || sale.customerPhone.isNotBlank()
+        ) { "Для продажи в долг укажите покупателя" }
         // Один товар может стоять в нескольких строках: сравниваем сумму с остатком.
         val totals = items.groupBy { it.productId }.mapValues { (_, rows) -> rows.sumOf { it.quantity } }
         for ((productId, needed) in totals) {
@@ -393,4 +426,161 @@ abstract class OperationsDao {
             )
         )
     }
+
+    /** Погашение долга по чеку (частями). Сумма не больше текущего долга. */
+    @Transaction
+    open suspend fun recordDebtPayment(saleId: Long, amountKzt: Long, paymentMethod: String, nowMs: Long): Long {
+        val s = sale(saleId) ?: throw IllegalArgumentException("Чек не найден")
+        val debt = debtOf(s.totalKzt - returnedAmount(saleId), s.paidKzt, repaidAmount(saleId))
+        repayable(debt, amountKzt)
+        return insertDebtPayment(
+            DebtPaymentEntity(
+                saleId = saleId,
+                amountKzt = amountKzt,
+                paymentMethod = paymentMethod,
+                createdAtEpochMs = nowMs,
+            )
+        )
+    }
+
+    /**
+     * Возврат части позиции продажи. toStock = true: товар возвращается на склад (встречное движение RETURN).
+     * toStock = false: товар списывается, остаток не меняется. Сумма уменьшает чек и долг.
+     */
+    @Transaction
+    open suspend fun recordReturn(
+        saleItemId: Long,
+        quantity: Int,
+        reason: String,
+        toStock: Boolean,
+        nowMs: Long,
+    ): Long {
+        require(reason.isNotBlank()) { "Укажите причину возврата" }
+        val item = saleItem(saleItemId) ?: throw IllegalArgumentException("Позиция чека не найдена")
+        val left = returnable(item.quantity, returnedQty(saleItemId))
+        require(quantity in 1..left) { "Можно вернуть не больше $left шт." }
+        val amount = returnAmount(item.lineTotalKzt, item.quantity, quantity)
+        val movementId = if (toStock) {
+            insertMovement(
+                StockMovementEntity(
+                    productId = item.productId,
+                    type = MovementType.RETURN.name,
+                    delta = quantity,
+                    createdAtEpochMs = nowMs,
+                    refId = item.saleId,
+                    comment = "возврат покупателя: $reason",
+                )
+            )
+        } else null
+        return insertSaleReturn(
+            SaleReturnEntity(
+                saleId = item.saleId,
+                saleItemId = saleItemId,
+                productId = item.productId,
+                quantity = quantity,
+                reason = reason,
+                toStock = toStock,
+                amountKzt = amount,
+                createdAtEpochMs = nowMs,
+                movementId = movementId,
+            )
+        )
+    }
+}
+
+/** Строка журнала продаж: сумма, оплата, возвраты, погашения. Долг считается здесь же. */
+data class SaleSummaryRow(
+    val id: Long,
+    val createdAtEpochMs: Long,
+    val paymentMethod: String,
+    val customerName: String,
+    val customerPhone: String,
+    val subtotalKzt: Long,
+    val discountKzt: Long,
+    val totalKzt: Long,
+    val paidKzt: Long,
+    val returnedKzt: Long,
+    val repaidKzt: Long,
+    val comment: String,
+) {
+    val netKzt: Long get() = totalKzt - returnedKzt
+    val debtKzt: Long get() = debtOf(netKzt, paidKzt, repaidKzt)
+}
+
+data class SaleItemRow(
+    val id: Long,
+    val saleId: Long,
+    val productId: Long,
+    val productName: String,
+    val quantity: Int,
+    val unitPriceKzt: Long,
+    val lineTotalKzt: Long,
+    val returnedQty: Int,
+)
+
+data class SaleReturnRow(
+    val id: Long,
+    val saleId: Long,
+    val productName: String,
+    val quantity: Int,
+    val reason: String,
+    val toStock: Boolean,
+    val amountKzt: Long,
+    val createdAtEpochMs: Long,
+)
+
+private const val SALE_SUMMARY = """
+    SELECT s.id AS id, s.createdAtEpochMs AS createdAtEpochMs, s.paymentMethod AS paymentMethod,
+           s.customerName AS customerName, s.customerPhone AS customerPhone,
+           s.subtotalKzt AS subtotalKzt, s.discountKzt AS discountKzt, s.totalKzt AS totalKzt,
+           s.paidKzt AS paidKzt, s.comment AS comment,
+           (SELECT COALESCE(SUM(r.amountKzt), 0) FROM sale_returns r WHERE r.saleId = s.id) AS returnedKzt,
+           (SELECT COALESCE(SUM(d.amountKzt), 0) FROM debt_payments d WHERE d.saleId = s.id) AS repaidKzt
+    FROM sales s
+"""
+
+@Dao
+interface SalesJournalDao {
+    @Query("$SALE_SUMMARY ORDER BY s.createdAtEpochMs DESC, s.id DESC")
+    fun observeSales(): Flow<List<SaleSummaryRow>>
+
+    @Query("$SALE_SUMMARY WHERE s.id = :id")
+    suspend fun sale(id: Long): SaleSummaryRow?
+
+    @Query(
+        """
+        SELECT i.id AS id, i.saleId AS saleId, i.productId AS productId, p.name AS productName,
+               i.quantity AS quantity, i.unitPriceKzt AS unitPriceKzt, i.lineTotalKzt AS lineTotalKzt,
+               (SELECT COALESCE(SUM(r.quantity), 0) FROM sale_returns r WHERE r.saleItemId = i.id) AS returnedQty
+        FROM sale_items i JOIN products p ON p.id = i.productId
+        WHERE i.saleId = :saleId ORDER BY i.id
+        """
+    )
+    suspend fun items(saleId: Long): List<SaleItemRow>
+
+    @Query("SELECT * FROM debt_payments WHERE saleId = :saleId ORDER BY createdAtEpochMs, id")
+    suspend fun repayments(saleId: Long): List<DebtPaymentEntity>
+
+    @Query(
+        """
+        SELECT r.id AS id, r.saleId AS saleId, p.name AS productName, r.quantity AS quantity,
+               r.reason AS reason, r.toStock AS toStock, r.amountKzt AS amountKzt,
+               r.createdAtEpochMs AS createdAtEpochMs
+        FROM sale_returns r JOIN products p ON p.id = r.productId
+        ORDER BY r.createdAtEpochMs DESC, r.id DESC
+        """
+    )
+    fun observeReturns(): Flow<List<SaleReturnRow>>
+
+    @Query("SELECT * FROM cart_drafts ORDER BY createdAtEpochMs DESC, id DESC")
+    fun observeDrafts(): Flow<List<CartDraftEntity>>
+
+    @Query("SELECT * FROM cart_drafts WHERE id = :id")
+    suspend fun draft(id: Long): CartDraftEntity?
+
+    @Insert
+    suspend fun insertDraft(draft: CartDraftEntity): Long
+
+    @Query("DELETE FROM cart_drafts WHERE id = :id")
+    suspend fun deleteDraft(id: Long)
 }
