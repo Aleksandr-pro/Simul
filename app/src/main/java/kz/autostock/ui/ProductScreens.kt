@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -355,7 +356,11 @@ private fun Field(
         label = { Text(label) },
         singleLine = !multiline,
         modifier = Modifier.fillMaxWidth(),
-        keyboardOptions = if (number) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
+        keyboardOptions = KeyboardOptions(
+            keyboardType = if (number) KeyboardType.Number else KeyboardType.Text,
+            // «Далее» на клавиатуре переводит фокус в следующее поле формы.
+            imeAction = if (multiline) ImeAction.Default else ImeAction.Next,
+        ),
     )
 }
 
