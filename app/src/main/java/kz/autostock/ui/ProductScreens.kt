@@ -26,6 +26,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -34,6 +35,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -320,6 +322,28 @@ private fun ProductFormScreen(vm: AppViewModel, initial: ProductInput, onBack: (
         Field("Закупочная цена за шт., ₸", form.purchasePrice, number = true) { form = form.copy(purchasePrice = it) }
         Field("Розничная цена, ₸", form.retailPrice, number = true) { form = form.copy(retailPrice = it) }
         Field("Минимальный остаток, шт.", form.minStock, number = true) { form = form.copy(minStock = it) }
+
+        Text("Скидка на товар", fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("NONE" to "Нет", "PERCENT" to "Процент", "AMOUNT" to "Сумма").forEach { (code, label) ->
+                FilterChip(
+                    selected = form.discountKind == code,
+                    onClick = { form = form.copy(discountKind = code) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        if (form.discountKind != "NONE") {
+            Field(
+                if (form.discountKind == "PERCENT") "Скидка, %" else "Скидка за штуку, ₸",
+                form.discountValue, number = true,
+            ) { form = form.copy(discountValue = it) }
+            Field("Действует до (дд.мм.гггг), пусто — бессрочно", form.discountUntil) { form = form.copy(discountUntil = it) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Switch(checked = form.discountOn, onCheckedChange = { form = form.copy(discountOn = it) })
+                Text(if (form.discountOn) "Скидка включена" else "Скидка выключена (временно)")
+            }
+        }
 
         Field("Штрихкод", form.barcode) { form = form.copy(barcode = it) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

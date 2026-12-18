@@ -23,11 +23,27 @@ import kz.autostock.data.ProductEntity
 import kz.autostock.data.ProductRow
 import kz.autostock.data.SaleEntity
 import kz.autostock.data.SaleItemEntity
+import kz.autostock.data.SaleItemRow
+import kz.autostock.data.SaleReturnRow
+import kz.autostock.data.SaleSummaryRow
+import kz.autostock.data.CartDraftEntity
+import kz.autostock.data.DebtPaymentEntity
 import kz.autostock.data.SalesSummary
+import kz.autostock.domain.DraftLine
+import kz.autostock.domain.PaymentMethod
 import kz.autostock.domain.ProductFilterState
+import kz.autostock.domain.allocate
+import kz.autostock.domain.checkDiscountOff
+import kz.autostock.domain.decodeDraft
+import kz.autostock.domain.encodeDraft
+import kz.autostock.domain.lineTotal
+import kz.autostock.domain.productDiscount
 import kz.autostock.domain.UNITS
 import kz.autostock.domain.applyFilter
 import kz.autostock.domain.newInternalBarcode
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 
 data class CartLine(
@@ -36,8 +52,9 @@ data class CartLine(
     val quantity: Int,
     val unitPriceKzt: Long,
     val discountPercent: Int,
+    val discountPerUnitKzt: Long = 0,
 ) {
-    val lineTotalKzt: Long get() = unitPriceKzt * quantity * (100 - discountPercent) / 100
+    val lineTotalKzt: Long get() = lineTotal(unitPriceKzt, quantity, discountPercent, discountPerUnitKzt)
 }
 
 class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
@@ -122,6 +139,17 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
             it.toIntOrNull()?.takeIf { d -> d > 0 } ?: throw IllegalArgumentException("Диаметр — целое число мм")
         }
         val barcode = input.barcode.trim().ifEmpty { null }
+        val discountKind = input.discountKind.takeIf { it == "PERCENT" || it == "AMOUNT" } ?: "NONE"
+        val discountValue = if (discountKind == "NONE") 0 else {
+            input.discountValue.trim().toIntOrNull()?.takeIf { it > 0 }
+                ?: throw IllegalArgumentException("Скидка — целое число больше нуля")
+        }
+        if (discountKind == "PERCENT") require(discountValue <= 100) { "Скидка в процентах — не больше 100" }
+        val discountUntil = try {
+            endOfDayMs(input.discountUntil)
+        } catch (e: java.time.format.DateTimeParseException) {
+            throw IllegalArgumentException("Срок скидки — в формате дд.мм.гггг")
+        }
         require(db.products().countSku(sku, input.id) == 0) { "Артикул «$sku» уже занят" }
         if (barcode != null) {
             require(db.products().countBarcode(barcode, input.id) == 0) { "Этот штрихкод уже у другого товара" }
@@ -148,6 +176,10 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
             note = input.note.trim(),
             photoPaths = input.photoPaths.joinToString("\n"),
             lastSupplyAtEpochMs = input.lastSupplyAtEpochMs,
+            discountKind = discountKind,
+            discountValue = discountValue,
+            discountUntilEpochMs = discountUntil,
+            discountOn = input.discountOn,
         )
         if (input.id == 0L) db.products().insert(entity) else db.products().update(entity)
     }
@@ -285,23 +317,43 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
 
     // ---- корзина продажи ----
 
+    /** Добавляет товар в чек. Скидка из карточки товара применяется сразу, если она действует. */
     fun addToCart(product: ProductRow) {
         val current = _cart.value
         val existing = current.find { it.productId == product.id }
-        _cart.value = if (existing != null) {
-            current.map { if (it.productId == product.id) it.copy(quantity = it.quantity + 1) else it }
+        if (existing != null) {
+            if (existing.quantity + 1 > product.balance) {
+                _message.value = "На складе только ${product.balance} ${product.unit}"
+                return
+            }
+            _cart.value = current.map { if (it.productId == product.id) it.copy(quantity = it.quantity + 1) else it }
         } else {
-            current + CartLine(product.id, product.name, 1, product.retailPriceKzt, 0)
+            if (product.balance < 1) {
+                _message.value = "Товара нет на складе"
+                return
+            }
+            val off = productDiscount(
+                product.discountKind, product.discountValue, product.discountUntilEpochMs,
+                product.discountOn, System.currentTimeMillis(),
+            )
+            _cart.value = current + CartLine(
+                product.id, product.name, 1, product.retailPriceKzt, off.percent, off.amountPerUnitKzt,
+            )
         }
     }
 
+    /** Меняет количество в чеке. Сверх остатка не даёт, сообщает, сколько есть. */
     fun changeQuantity(productId: Long, delta: Int) {
+        val balance = products.value.find { it.id == productId }?.balance ?: 0
+        val line = _cart.value.find { it.productId == productId } ?: return
+        val next = line.quantity + delta
+        if (next > balance) {
+            _message.value = "На складе только $balance шт."
+            return
+        }
         _cart.value = _cart.value.mapNotNull {
             if (it.productId != productId) it
-            else {
-                val q = it.quantity + delta
-                if (q <= 0) null else it.copy(quantity = q)
-            }
+            else if (next <= 0) null else it.copy(quantity = next)
         }
     }
 
@@ -312,31 +364,150 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
 
     fun clearCart() { _cart.value = emptyList() }
 
-    fun checkout(paymentMethod: String) = launchSafe("Продажа оформлена") {
-        val lines = _cart.value
-        require(lines.isNotEmpty()) { "Корзина пуста" }
-        val now = System.currentTimeMillis()
-        val subtotal = lines.sumOf { it.unitPriceKzt * it.quantity }
-        val total = lines.sumOf { it.lineTotalKzt }
-        val sale = SaleEntity(
-            createdAtEpochMs = now,
-            paymentMethod = paymentMethod,
-            subtotalKzt = subtotal,
-            discountKzt = subtotal - total,
-            totalKzt = total,
-        )
-        val items = lines.map {
-            SaleItemEntity(
-                saleId = 0,
-                productId = it.productId,
-                quantity = it.quantity,
-                unitPriceKzt = it.unitPriceKzt,
-                discountKzt = it.unitPriceKzt * it.quantity - it.lineTotalKzt,
-                lineTotalKzt = it.lineTotalKzt,
-            )
+    /**
+     * Оформление чека. paidKzt = null — оплачено полностью. Меньше суммы — продажа в долг
+     * (нужен покупатель). Скидка на чек распределяется по строкам пропорционально.
+     */
+    fun checkout(
+        payment: PaymentMethod,
+        customerName: String,
+        customerPhone: String,
+        paidKzt: Long?,
+        checkPercent: Int,
+        checkAmountKzt: Long,
+        comment: String = "",
+        onDone: (Long) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            try {
+                val lines = _cart.value
+                require(lines.isNotEmpty()) { "Корзина пуста" }
+                val now = System.currentTimeMillis()
+                val gross = lines.sumOf { it.unitPriceKzt * it.quantity }
+                val afterLines = lines.map { it.lineTotalKzt }
+                val sumLines = afterLines.sum()
+                val total = sumLines - checkDiscountOff(sumLines, checkPercent, checkAmountKzt)
+                val paid = paidKzt ?: total
+                val itemTotals = allocate(total, afterLines)
+                val sale = SaleEntity(
+                    createdAtEpochMs = now,
+                    paymentMethod = payment.name,
+                    subtotalKzt = gross,
+                    discountKzt = gross - total,
+                    totalKzt = total,
+                    customerName = customerName.trim(),
+                    customerPhone = customerPhone.trim(),
+                    paidKzt = paid,
+                    comment = comment.trim(),
+                )
+                val items = lines.mapIndexed { i, l ->
+                    SaleItemEntity(
+                        saleId = 0,
+                        productId = l.productId,
+                        quantity = l.quantity,
+                        unitPriceKzt = l.unitPriceKzt,
+                        discountKzt = l.unitPriceKzt * l.quantity - itemTotals[i],
+                        lineTotalKzt = itemTotals[i],
+                    )
+                }
+                val id = db.operations().recordSale(sale, items, now)
+                _cart.value = emptyList()
+                _message.value = if (paid < total) "Продажа в долг: ${total - paid} ₸" else "Продажа оформлена"
+                onDone(id)
+            } catch (e: Exception) {
+                _message.value = e.message ?: "Ошибка"
+            }
         }
-        db.operations().recordSale(sale, items, now)
-        _cart.value = emptyList()
+    }
+
+    // ---- черновики корзины ----
+
+    val drafts: StateFlow<List<CartDraftEntity>> =
+        db.salesJournal().observeDrafts().stateIn(viewModelScope, started, emptyList())
+
+    /** Сохраняет текущую корзину как черновик и очищает чек. */
+    fun saveDraft(title: String) {
+        viewModelScope.launch {
+            try {
+                val lines = _cart.value
+                require(lines.isNotEmpty()) { "Корзина пуста" }
+                db.salesJournal().insertDraft(
+                    CartDraftEntity(
+                        title = title.trim().ifEmpty { "Черновик ${System.currentTimeMillis() % 100000}" },
+                        createdAtEpochMs = System.currentTimeMillis(),
+                        payload = encodeDraft(lines.map { DraftLine(it.productId, it.quantity, it.discountPercent, it.discountPerUnitKzt) }),
+                    )
+                )
+                _cart.value = emptyList()
+                _message.value = "Черновик сохранён"
+            } catch (e: Exception) {
+                _message.value = e.message ?: "Ошибка"
+            }
+        }
+    }
+
+    /** Возвращает черновик в чек (черновик при этом удаляется из списка). */
+    fun openDraft(id: Long) {
+        viewModelScope.launch {
+            try {
+                val d = db.salesJournal().draft(id) ?: error("Черновик не найден")
+                val byId = products.value.associateBy { it.id }
+                _cart.value = decodeDraft(d.payload).mapNotNull { line ->
+                    val p = byId[line.productId] ?: return@mapNotNull null
+                    CartLine(p.id, p.name, line.quantity, p.retailPriceKzt, line.percent, line.amountPerUnit)
+                }
+                db.salesJournal().deleteDraft(id)
+                _message.value = "Черновик открыт"
+            } catch (e: Exception) {
+                _message.value = e.message ?: "Ошибка"
+            }
+        }
+    }
+
+    fun deleteDraft(id: Long) {
+        viewModelScope.launch { db.salesJournal().deleteDraft(id) }
+    }
+
+    // ---- чеки, долги, возвраты ----
+
+    val sales: StateFlow<List<SaleSummaryRow>> =
+        db.salesJournal().observeSales().stateIn(viewModelScope, started, emptyList())
+
+    val saleReturns: StateFlow<List<SaleReturnRow>> =
+        db.salesJournal().observeReturns().stateIn(viewModelScope, started, emptyList())
+
+    /** Данные чека для просмотра и PDF: сам чек, позиции и погашения. */
+    fun loadReceipt(saleId: Long, onReady: (SaleSummaryRow, List<SaleItemRow>, List<DebtPaymentEntity>) -> Unit) {
+        viewModelScope.launch {
+            val sale = db.salesJournal().sale(saleId)
+            if (sale == null) {
+                _message.value = "Чек не найден"
+            } else {
+                onReady(sale, db.salesJournal().items(saleId), db.salesJournal().repayments(saleId))
+            }
+        }
+    }
+
+    fun loadSaleItems(saleId: Long, onReady: (List<SaleItemRow>) -> Unit) {
+        viewModelScope.launch { onReady(db.salesJournal().items(saleId)) }
+    }
+
+    fun recordDebtPayment(saleId: Long, amountKzt: Long, method: PaymentMethod) =
+        launchSafe("Оплата по долгу принята") {
+            db.operations().recordDebtPayment(saleId, amountKzt, method.name, System.currentTimeMillis())
+        }
+
+    fun recordSaleReturn(saleItemId: Long, quantity: Int, reason: String, toStock: Boolean) =
+        launchSafe(if (toStock) "Возврат на склад оформлен" else "Возврат списан") {
+            db.operations().recordReturn(saleItemId, quantity, reason.trim(), toStock, System.currentTimeMillis())
+        }
+
+    /** Конец дня по местному времени для срока скидки. Формат даты: dd.MM.yyyy. */
+    fun endOfDayMs(dateText: String): Long? {
+        val t = dateText.trim()
+        if (t.isEmpty()) return null
+        val date = LocalDate.parse(t, DateTimeFormatter.ofPattern("dd.MM.yyyy"))
+        return date.atTime(23, 59, 59).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
     }
 
     private fun launchSafe(success: String, block: suspend () -> Unit) {

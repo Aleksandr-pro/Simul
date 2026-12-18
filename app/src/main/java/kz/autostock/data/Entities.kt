@@ -39,6 +39,11 @@ data class ProductEntity(
     /** Пути к файлам фото через перевод строки. */
     @ColumnInfo(defaultValue = "''") val photoPaths: String = "",
     val lastSupplyAtEpochMs: Long? = null,
+    /** Скидка на товар: NONE, PERCENT или AMOUNT (сумма за штуку). */
+    @ColumnInfo(defaultValue = "'NONE'") val discountKind: String = "NONE",
+    @ColumnInfo(defaultValue = "0") val discountValue: Int = 0,
+    val discountUntilEpochMs: Long? = null,
+    @ColumnInfo(defaultValue = "1") val discountOn: Boolean = true,
 )
 
 /**
@@ -76,6 +81,43 @@ data class SaleEntity(
     val discountKzt: Long,
     val totalKzt: Long,
     val comment: String = "",
+    @ColumnInfo(defaultValue = "''") val customerName: String = "",
+    @ColumnInfo(defaultValue = "''") val customerPhone: String = "",
+    @ColumnInfo(defaultValue = "0") val paidKzt: Long = 0,
+)
+
+/** Погашение долга по чеку. Записи не удаляются. */
+@Entity(tableName = "debt_payments")
+data class DebtPaymentEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val saleId: Long,
+    val amountKzt: Long,
+    val paymentMethod: String,
+    val createdAtEpochMs: Long,
+)
+
+/** Возврат от покупателя. toStock = true — вернуть на склад, false — списать. */
+@Entity(tableName = "sale_returns")
+data class SaleReturnEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val saleId: Long,
+    val saleItemId: Long,
+    val productId: Long,
+    val quantity: Int,
+    val reason: String,
+    val toStock: Boolean,
+    val amountKzt: Long,
+    val createdAtEpochMs: Long,
+    val movementId: Long? = null,
+)
+
+/** Черновик корзины: строки сохранены текстом в payload (см. domain/Sales.kt). */
+@Entity(tableName = "cart_drafts")
+data class CartDraftEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val title: String,
+    val createdAtEpochMs: Long,
+    val payload: String,
 )
 
 @Entity(
