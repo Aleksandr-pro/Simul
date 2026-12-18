@@ -3,25 +3,24 @@ package kz.autostock
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
+import androidx.activity.viewModels
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import kz.autostock.ui.AppViewModel
+import kz.autostock.ui.AutoStockRoot
 
 class MainActivity : ComponentActivity() {
+    private val vm: AppViewModel by viewModels {
+        AppViewModel.factory((application as AutoStockApp).db)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
-                    Column(modifier = Modifier.padding(24.dp)) {
-                        Text("AutoStock")
-                        Text("Склад активен. Экраны появятся на следующих этапах.")
-                    }
+                Surface(modifier = Modifier) {
+                    AutoStockRoot(vm)
                 }
             }
         }

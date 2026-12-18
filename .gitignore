@@ -10,3 +10,6 @@ app/build/
 *.jks
 keystore.properties
 .DS_Store
+
+# локальные секреты (не коммитить)
+.secrets/
