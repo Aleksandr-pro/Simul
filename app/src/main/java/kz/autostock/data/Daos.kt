@@ -4,12 +4,13 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 import kz.autostock.domain.InsufficientStockException
 import kz.autostock.domain.MovementType
 import kz.autostock.domain.StockLedger
 
-/** Товар с текущим остатком, который считается из журнала движений. */
+/** Товар со всеми полями карточки и текущим остатком (считается из журнала движений). */
 data class ProductRow(
     val id: Long,
     val name: String,
@@ -20,6 +21,18 @@ data class ProductRow(
     val purchasePriceKzt: Long,
     val retailPriceKzt: Long,
     val minStock: Int,
+    val archived: Boolean,
+    val createdAtEpochMs: Long,
+    val unit: String,
+    val family: String?,
+    val variantLabel: String,
+    val barcode: String?,
+    val storageLocation: String,
+    val supplierName: String,
+    val specs: String,
+    val note: String,
+    val photoPaths: String,
+    val lastSupplyAtEpochMs: Long?,
     val balance: Int,
 )
 
@@ -34,27 +47,33 @@ data class MovementRow(
 
 data class SalesSummary(val count: Int, val revenueKzt: Long)
 
+private const val PRODUCT_WITH_BALANCE = """
+    SELECT p.*, COALESCE((SELECT SUM(m.delta) FROM stock_movements m WHERE m.productId = p.id), 0) AS balance
+    FROM products p
+"""
+
 @Dao
 interface ProductDao {
     @Insert
     suspend fun insert(product: ProductEntity): Long
 
-    @Query(
-        """
-        SELECT p.id AS id, p.name AS name, p.sku AS sku, p.category AS category,
-               p.diameterMm AS diameterMm, p.piecesPerPack AS piecesPerPack,
-               p.purchasePriceKzt AS purchasePriceKzt, p.retailPriceKzt AS retailPriceKzt,
-               p.minStock AS minStock,
-               COALESCE((SELECT SUM(m.delta) FROM stock_movements m WHERE m.productId = p.id), 0) AS balance
-        FROM products p
-        WHERE p.archived = 0
-        ORDER BY p.name
-        """
-    )
-    fun observeRows(): Flow<List<ProductRow>>
+    @Update
+    suspend fun update(product: ProductEntity): Int
 
-    @Query("SELECT COUNT(*) FROM products WHERE sku = :sku")
-    suspend fun countBySku(sku: String): Int
+    @Query("UPDATE products SET archived = :archived WHERE id = :id")
+    suspend fun setArchived(id: Long, archived: Boolean)
+
+    @Query("$PRODUCT_WITH_BALANCE ORDER BY p.name")
+    fun observeAll(): Flow<List<ProductRow>>
+
+    @Query("SELECT * FROM products WHERE id = :id")
+    suspend fun entity(id: Long): ProductEntity?
+
+    @Query("SELECT COUNT(*) FROM products WHERE sku = :sku AND id != :exceptId")
+    suspend fun countSku(sku: String, exceptId: Long): Int
+
+    @Query("SELECT COUNT(*) FROM products WHERE barcode = :barcode AND id != :exceptId")
+    suspend fun countBarcode(barcode: String, exceptId: Long): Int
 }
 
 @Dao
@@ -114,6 +133,9 @@ abstract class OperationsDao {
     @Query("UPDATE products SET purchasePriceKzt = :price WHERE id = :productId")
     protected abstract suspend fun setPurchasePrice(productId: Long, price: Long)
 
+    @Query("UPDATE products SET lastSupplyAtEpochMs = :ts WHERE id = :productId")
+    protected abstract suspend fun setLastSupply(productId: Long, ts: Long)
+
     @Transaction
     open suspend fun recordSale(sale: SaleEntity, items: List<SaleItemEntity>, nowMs: Long): Long {
         require(items.isNotEmpty()) { "Продажа без позиций" }
@@ -121,7 +143,7 @@ abstract class OperationsDao {
         // Один товар может стоять в нескольких строках: сравниваем сумму с остатком.
         val totals = items.groupBy { it.productId }.mapValues { (_, rows) -> rows.sumOf { it.quantity } }
         for ((productId, needed) in totals) {
-            require(activeCount(productId) == 1) { "Товар $productId недоступен" }
+            require(activeCount(productId) == 1) { "Товар $productId недоступен (в архиве?)" }
             val available = balance(productId)
             if (available < needed) throw InsufficientStockException(productId, available, needed)
         }
@@ -145,7 +167,7 @@ abstract class OperationsDao {
     @Transaction
     open suspend fun recordSupply(productId: Long, packs: Int, purchasePriceKzt: Long, nowMs: Long): Long {
         val p = product(productId) ?: throw IllegalArgumentException("Товар не найден")
-        require(p.archived.not()) { "Товар в архиве" }
+        require(!p.archived) { "Товар в архиве" }
         require(purchasePriceKzt >= 0) { "Цена не может быть отрицательной" }
         val pieces = StockLedger.piecesFromPacks(packs, p.piecesPerPack)
         require(pieces > 0) { "Количество должно быть больше нуля" }
@@ -159,6 +181,7 @@ abstract class OperationsDao {
             )
         )
         setPurchasePrice(productId, purchasePriceKzt)
+        setLastSupply(productId, nowMs)
         return movementId
     }
 
@@ -180,8 +203,8 @@ abstract class OperationsDao {
     }
 
     /**
-     * Отмена ошибочной поставки: не удаляет исходную запись, а добавляет встречное движение.
-     * Отмена возможна, только если уже оприходованный товар ещё не продан.
+     * Отмена ошибочной поставки: исходная запись остаётся, добавляется встречное движение.
+     * Отмена возможна, только если оприходованный товар ещё не продан.
      */
     @Transaction
     open suspend fun cancelSupply(movementId: Long, nowMs: Long): Long {

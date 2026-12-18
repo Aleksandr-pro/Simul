@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -17,6 +18,10 @@ import kz.autostock.data.ProductRow
 import kz.autostock.data.SaleEntity
 import kz.autostock.data.SaleItemEntity
 import kz.autostock.data.SalesSummary
+import kz.autostock.domain.ProductFilterState
+import kz.autostock.domain.UNITS
+import kz.autostock.domain.applyFilter
+import kz.autostock.domain.newInternalBarcode
 import java.util.Calendar
 
 data class CartLine(
@@ -33,8 +38,24 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
 
     private val started = SharingStarted.WhileSubscribed(5_000)
 
+    /** Все товары, включая архив. */
+    val allProducts: StateFlow<List<ProductRow>> =
+        db.products().observeAll().stateIn(viewModelScope, started, emptyList())
+
+    /** Только активные товары: для продажи и прихода. */
     val products: StateFlow<List<ProductRow>> =
-        db.products().observeRows().stateIn(viewModelScope, started, emptyList())
+        allProducts.map { list -> list.filter { !it.archived } }.stateIn(viewModelScope, started, emptyList())
+
+    val categories: StateFlow<List<String>> = allProducts
+        .map { list -> list.map { it.category }.filter { it.isNotBlank() }.distinct().sorted() }
+        .stateIn(viewModelScope, started, emptyList())
+
+    private val _filter = MutableStateFlow(ProductFilterState())
+    val filter: StateFlow<ProductFilterState> = _filter.asStateFlow()
+
+    val visibleProducts: StateFlow<List<ProductRow>> =
+        combine(allProducts, _filter) { list, f -> list.applyFilter(f) }
+            .stateIn(viewModelScope, started, emptyList())
 
     val movements: StateFlow<List<MovementRow>> =
         db.movements().observeRecent().stateIn(viewModelScope, started, emptyList())
@@ -57,35 +78,112 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
 
     fun clearMessage() { _message.value = null }
 
-    fun addProduct(
-        name: String,
-        sku: String,
-        category: String,
-        diameterMm: Int?,
-        piecesPerPack: Int,
-        purchasePriceKzt: Long,
-        retailPriceKzt: Long,
-        minStock: Int,
-    ) = launchSafe("Товар «$name» добавлен") {
-        require(name.isNotBlank()) { "Введите название" }
-        require(sku.isNotBlank()) { "Введите артикул" }
-        require(piecesPerPack > 0) { "В упаковке должно быть хотя бы 1 шт." }
-        require(retailPriceKzt >= 0 && purchasePriceKzt >= 0) { "Цены не могут быть отрицательными" }
-        require(db.products().countBySku(sku.trim()) == 0) { "Артикул «$sku» уже есть" }
-        db.products().insert(
-            ProductEntity(
-                name = name.trim(),
-                sku = sku.trim(),
-                category = category.trim().ifEmpty { "Без категории" },
-                diameterMm = diameterMm,
-                piecesPerPack = piecesPerPack,
-                purchasePriceKzt = purchasePriceKzt,
-                retailPriceKzt = retailPriceKzt,
-                minStock = minStock,
-                createdAtEpochMs = System.currentTimeMillis(),
-            )
-        )
+    fun notify(text: String) { _message.value = text }
+
+    fun updateFilter(transform: (ProductFilterState) -> ProductFilterState) {
+        _filter.value = transform(_filter.value)
     }
+
+    // ---- карточка товара ----
+
+    /** Сохраняет карточку. Вызывает onSaved только при успехе, при ошибке остаётся в форме. */
+    fun saveProduct(input: ProductInput, onSaved: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                saveInternal(input)
+                _message.value = "Карточка сохранена"
+                onSaved()
+            } catch (e: Exception) {
+                _message.value = e.message ?: "Ошибка сохранения"
+            }
+        }
+    }
+
+    private suspend fun saveInternal(input: ProductInput) {
+        val name = input.name.trim()
+        require(name.isNotEmpty()) { "Введите название" }
+        val sku = input.sku.trim()
+        require(sku.isNotEmpty()) { "Введите артикул" }
+        require(input.unit in UNITS) { "Выберите единицу учёта" }
+        val pieces = input.piecesPerPack.toIntOrNull() ?: 0
+        require(pieces > 0) { "В упаковке должно быть хотя бы 1 шт." }
+        val purchase = input.purchasePrice.toLongOrNull() ?: 0L
+        val retail = input.retailPrice.toLongOrNull() ?: 0L
+        require(purchase >= 0 && retail >= 0) { "Цены не могут быть отрицательными" }
+        val minStock = input.minStock.toIntOrNull() ?: 0
+        require(minStock >= 0) { "Минимальный остаток не может быть отрицательным" }
+        val diameter = input.diameterMm.trim().takeIf { it.isNotEmpty() }?.let {
+            it.toIntOrNull()?.takeIf { d -> d > 0 } ?: throw IllegalArgumentException("Диаметр — целое число мм")
+        }
+        val barcode = input.barcode.trim().ifEmpty { null }
+        require(db.products().countSku(sku, input.id) == 0) { "Артикул «$sku» уже занят" }
+        if (barcode != null) {
+            require(db.products().countBarcode(barcode, input.id) == 0) { "Этот штрихкод уже у другого товара" }
+        }
+        val entity = ProductEntity(
+            id = input.id,
+            name = name,
+            sku = sku,
+            category = input.category.trim(),
+            diameterMm = diameter,
+            piecesPerPack = pieces,
+            purchasePriceKzt = purchase,
+            retailPriceKzt = retail,
+            minStock = minStock,
+            archived = input.archived,
+            createdAtEpochMs = input.createdAtEpochMs,
+            unit = input.unit,
+            family = input.family.trim().ifEmpty { null },
+            variantLabel = input.variantLabel.trim(),
+            barcode = barcode,
+            storageLocation = input.storageLocation.trim(),
+            supplierName = input.supplierName.trim(),
+            specs = input.specs.trim(),
+            note = input.note.trim(),
+            photoPaths = input.photoPaths.joinToString("\n"),
+            lastSupplyAtEpochMs = input.lastSupplyAtEpochMs,
+        )
+        if (input.id == 0L) db.products().insert(entity) else db.products().update(entity)
+    }
+
+    /** Копия карточки для похожего товара или варианта. Артикул и штрихкод получают новые значения. */
+    fun duplicate(id: Long, onDone: (Long) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val src = db.products().entity(id) ?: error("Товар не найден")
+                var n = 2
+                var sku = "${src.sku}-2"
+                while (db.products().countSku(sku, 0) > 0) {
+                    n++
+                    sku = "${src.sku}-$n"
+                }
+                val newId = db.products().insert(
+                    src.copy(id = 0, sku = sku, barcode = null, archived = false, lastSupplyAtEpochMs = null)
+                )
+                _message.value = "Копия создана: проверьте артикул и штрихкод"
+                onDone(newId)
+            } catch (e: Exception) {
+                _message.value = e.message ?: "Ошибка копирования"
+            }
+        }
+    }
+
+    fun setArchived(id: Long, archived: Boolean) {
+        viewModelScope.launch {
+            db.products().setArchived(id, archived)
+            _message.value = if (archived) "Товар убран в архив" else "Товар возвращён из архива"
+        }
+    }
+
+    fun requestInternalBarcode(onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            var code = newInternalBarcode()
+            while (db.products().countBarcode(code, 0) > 0) code = newInternalBarcode()
+            onReady(code)
+        }
+    }
+
+    // ---- операции склада ----
 
     fun recordSupply(productId: Long, packs: Int, purchasePriceKzt: Long) =
         launchSafe("Поставка принята") {
@@ -107,12 +205,11 @@ class AppViewModel(private val db: AutoStockDatabase) : ViewModel() {
     fun addToCart(product: ProductRow) {
         val current = _cart.value
         val existing = current.find { it.productId == product.id }
-        val updated = if (existing != null) {
+        _cart.value = if (existing != null) {
             current.map { if (it.productId == product.id) it.copy(quantity = it.quantity + 1) else it }
         } else {
             current + CartLine(product.id, product.name, 1, product.retailPriceKzt, 0)
         }
-        _cart.value = updated
     }
 
     fun changeQuantity(productId: Long, delta: Int) {

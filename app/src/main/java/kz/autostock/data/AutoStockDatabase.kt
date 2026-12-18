@@ -15,7 +15,7 @@ import androidx.room.RoomDatabase
         SaleEntity::class,
         SaleItemEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class AutoStockDatabase : RoomDatabase() {

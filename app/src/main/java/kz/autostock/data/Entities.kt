@@ -1,12 +1,20 @@
 package kz.autostock.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-/** Цены в тенге целым числом (без копеек). */
-@Entity(tableName = "products", indices = [Index("sku", unique = true)])
+/** Цены в тенге целым числом (без копеек). Один вариант = одна строка (например, Ø40 и Ø25). */
+@Entity(
+    tableName = "products",
+    indices = [
+        Index("sku", unique = true),
+        Index("barcode", unique = true),
+        Index("family"),
+    ],
+)
 data class ProductEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String,
@@ -19,6 +27,18 @@ data class ProductEntity(
     val minStock: Int = 0,
     val archived: Boolean = false,
     val createdAtEpochMs: Long,
+    @ColumnInfo(defaultValue = "'шт'") val unit: String = "шт",
+    /** Группа вариантов: товары с одинаковым значением — варианты одного изделия. */
+    val family: String? = null,
+    @ColumnInfo(defaultValue = "''") val variantLabel: String = "",
+    val barcode: String? = null,
+    @ColumnInfo(defaultValue = "''") val storageLocation: String = "",
+    @ColumnInfo(defaultValue = "''") val supplierName: String = "",
+    @ColumnInfo(defaultValue = "''") val specs: String = "",
+    @ColumnInfo(defaultValue = "''") val note: String = "",
+    /** Пути к файлам фото через перевод строки. */
+    @ColumnInfo(defaultValue = "''") val photoPaths: String = "",
+    val lastSupplyAtEpochMs: Long? = null,
 )
 
 /**
