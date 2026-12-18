@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.text.KeyboardOptions
@@ -47,6 +48,7 @@ import kz.autostock.data.SupplyDocumentEntity
 import kz.autostock.data.SupplyItemRow
 import kz.autostock.data.SupplyLineInput
 import kz.autostock.data.SupplyPdf
+import kz.autostock.domain.Quantity
 import kz.autostock.domain.SupplyLine
 import kz.autostock.domain.WRITE_OFF_REASONS
 import kz.autostock.domain.documentNumber
@@ -108,6 +110,28 @@ fun ProductPicker(
     }
 }
 
+/** Количество кнопками «−» и «+» или с клавиатуры. max — верхняя граница (остаток). */
+@Composable
+fun QuantityField(label: String, value: String, max: Int? = null, onChange: (String) -> Unit) {
+    val n = Quantity.parse(value)
+    val tooMany = max != null && n > max
+    val warning: (@Composable () -> Unit)? = if (tooMany) ({ Text("Больше, чем на складе: $max шт.") }) else null
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { onChange(Quantity.step(value, -1, max)) }) { Text("−") }
+        OutlinedTextField(
+            value = value,
+            onValueChange = { onChange(it.filter(Char::isDigit).take(6)) },
+            label = { Text(label) },
+            singleLine = true,
+            isError = tooMany,
+            supportingText = warning,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+            modifier = Modifier.weight(1f),
+        )
+        OutlinedButton(onClick = { onChange(Quantity.step(value, +1, max)) }) { Text("+") }
+    }
+}
+
 @Composable
 private fun SupplyForm(vm: AppViewModel) {
     val context = LocalContext.current
@@ -122,6 +146,30 @@ private fun SupplyForm(vm: AppViewModel) {
     var comment by remember { mutableStateOf("") }
     var lastDoc by remember { mutableStateOf<Long?>(null) }
     var showNew by remember { mutableStateOf(false) }
+    var confirming by remember { mutableStateOf(false) }
+
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Подтвердить поставку?") },
+            text = {
+                Text("Позиций: ${lines.size}, штук: ${lines.sumOf { it.pieces }}.\nИтого: ${kzt(supplyTotal(lines.toList()))}.\nОстатки вырастут сразу.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    confirming = false
+                    val snapshot = lines.map { SupplyLineInput(it.productId, it.packs, it.priceKzt) }
+                    vm.recordSupplyDocument(supplier, comment, snapshot) { id ->
+                        lines.clear()
+                        supplier = ""
+                        comment = ""
+                        lastDoc = id
+                    }
+                }) { Text("Да, провести") }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Назад") } },
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -163,14 +211,11 @@ private fun SupplyForm(vm: AppViewModel) {
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(sel.name, fontWeight = FontWeight.SemiBold)
+                        QuantityField("Количество упаковок", packs) { packs = it }
+                        Text("= ${(packs.toIntOrNull() ?: 0) * sel.piecesPerPack} шт. · в упаковке ${sel.piecesPerPack} шт.")
                         OutlinedTextField(
-                            packs, { packs = it }, label = { Text("Количество упаковок") }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        )
-                        Text("= ${(packs.toIntOrNull() ?: 0) * sel.piecesPerPack} шт.")
-                        OutlinedTextField(
-                            price, { price = it }, label = { Text("Закупочная цена за шт., ₸") }, singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            price, { price = it.filter(Char::isDigit) }, label = { Text("Закупочная цена за шт., ₸") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                         )
                         Button(onClick = {
                             val n = packs.toIntOrNull() ?: 0
@@ -219,15 +264,7 @@ private fun SupplyForm(vm: AppViewModel) {
         item {
             Button(
                 enabled = lines.isNotEmpty(),
-                onClick = {
-                    val snapshot = lines.map { SupplyLineInput(it.productId, it.packs, it.priceKzt) }
-                    vm.recordSupplyDocument(supplier, comment, snapshot) { id ->
-                        lines.clear()
-                        supplier = ""
-                        comment = ""
-                        lastDoc = id
-                    }
-                },
+                onClick = { confirming = true },
             ) { Text("Подтвердить поставку") }
         }
 
@@ -341,6 +378,8 @@ private fun WriteOffSection(vm: AppViewModel) {
     var reason by remember { mutableStateOf(WRITE_OFF_REASONS.first()) }
     var comment by remember { mutableStateOf("") }
     var photo by remember { mutableStateOf<String?>(null) }
+    val current = picked?.let { sel -> products.find { it.id == sel.id } }
+    val stock = current?.balance ?: 0
 
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -362,11 +401,9 @@ private fun WriteOffSection(vm: AppViewModel) {
         item {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Выбрано: ${picked?.name ?: "—"}")
-                    OutlinedTextField(
-                        qty, { qty = it }, label = { Text("Количество, шт.") }, singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    )
+                    Text("Выбрано: ${current?.name ?: "—"}")
+                    if (current != null) Text("На складе: ${current.balance} ${current.unit}")
+                    QuantityField("Количество, шт.", qty, max = if (current != null) stock else null) { qty = it }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         WRITE_OFF_REASONS.forEach { r ->
                             FilterChip(selected = reason == r, onClick = { reason = r }, label = { Text(r) })
@@ -379,14 +416,14 @@ private fun WriteOffSection(vm: AppViewModel) {
                         }
                         if (photo != null) TextButton(onClick = { photo = null }) { Text("Убрать") }
                     }
-                    Button(onClick = {
-                        val p = picked
-                        val q = qty.toIntOrNull() ?: 0
-                        if (p == null) vm.notify("Выберите товар") else {
-                            vm.recordWriteOff(p.id, q, reason, comment, photo)
+                    Button(
+                        enabled = current != null && Quantity.canWriteOff(Quantity.parse(qty), stock),
+                        onClick = {
+                            val p = picked ?: return@Button
+                            vm.recordWriteOff(p.id, Quantity.parse(qty), reason, comment, photo)
                             picked = null; qty = "1"; comment = ""; photo = null
-                        }
-                    }) { Text("Списать") }
+                        },
+                    ) { Text("Списать") }
                 }
             }
         }
@@ -422,6 +459,8 @@ private fun SupplierReturnSection(vm: AppViewModel) {
     var qty by remember { mutableStateOf("1") }
     var supplier by remember { mutableStateOf("") }
     var reason by remember { mutableStateOf("") }
+    val current = picked?.let { sel -> products.find { it.id == sel.id } }
+    val stock = current?.balance ?: 0
 
     LazyColumn(
         modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -432,20 +471,21 @@ private fun SupplierReturnSection(vm: AppViewModel) {
         item {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Выбрано: ${picked?.name ?: "—"}")
-                    OutlinedTextField(
-                        qty, { qty = it }, label = { Text("Количество, шт.") }, singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    )
-                    OutlinedTextField(supplier, { supplier = it }, label = { Text("Поставщик") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(reason, { reason = it }, label = { Text("Причина") }, modifier = Modifier.fillMaxWidth())
-                    Button(onClick = {
-                        val p = picked
-                        if (p == null) vm.notify("Выберите товар") else {
-                            vm.recordSupplierReturn(p.id, qty.toIntOrNull() ?: 0, supplier, reason)
+                    Text("Выбрано: ${current?.name ?: "—"}")
+                    if (current != null) Text("На складе: ${current.balance} ${current.unit}")
+                    QuantityField("Количество, шт.", qty, max = if (current != null) stock else null) { qty = it }
+                    OutlinedTextField(supplier, { supplier = it }, label = { Text("Поставщик") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(reason, { reason = it }, label = { Text("Причина") }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), modifier = Modifier.fillMaxWidth())
+                    Button(
+                        enabled = current != null && Quantity.canWriteOff(Quantity.parse(qty), stock),
+                        onClick = {
+                            val p = picked ?: return@Button
+                            vm.recordSupplierReturn(p.id, Quantity.parse(qty), supplier, reason)
                             picked = null; qty = "1"; reason = ""
-                        }
-                    }) { Text("Оформить возврат") }
+                        },
+                    ) { Text("Оформить возврат") }
                 }
             }
         }
